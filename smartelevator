@@ -1,0 +1,515 @@
+"""
+Smart Elevator Control System - Complete Backend
+AI-powered elevator control with person detection and optimization
+"""
+
+from flask import Flask, jsonify, request, Blueprint
+from flask_cors import CORS
+from flask_socketio import SocketIO, emit
+import cv2
+import numpy as np
+from datetime import datetime, timedelta
+import logging
+import asyncio
+from enum import Enum
+from typing import Dict, List, Tuple, Optional
+import json
+
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+
+class Config:
+    """System configuration"""
+    SECRET_KEY = 'smart-elevator-secret-key-2025'
+    DEBUG = True
+    
+    # Elevator Settings
+    TOTAL_FLOORS = 6
+    ELEVATOR_SPEED = 2  # seconds per floor
+    DOOR_OPEN_TIME = 3
+    
+    # AI Settings
+    CONFIDENCE_THRESHOLD = 0.5
+    PERSON_CLASS_ID = 0  # COCO dataset
+    
+    # Energy
+    ENERGY_PER_TRIP = 0.5  # kWh
+    COST_PER_KWH = 0.12  # USD
+
+# ============================================================================
+# LOGGING SETUP
+# ============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler('elevator_system.log')
+    ]
+)
+logger = logging.getLogger(_name_)
+
+# ============================================================================
+# MODELS
+# ============================================================================
+
+class ElevatorState(Enum):
+    """Elevator operational states"""
+    IDLE = "idle"
+    MOVING_UP = "moving_up"
+    MOVING_DOWN = "moving_down"
+    DOORS_OPENING = "doors_opening"
+    DOORS_CLOSING = "doors_closing"
+    EMERGENCY_STOP = "emergency_stop"
+
+class Elevator:
+    """Elevator data model"""
+    
+    def _init_(self, elevator_id=1, total_floors=6):
+        self.id = elevator_id
+        self.current_floor = 0
+        self.destination_floor = None
+        self.state = ElevatorState.IDLE
+        self.total_floors = total_floors
+        self.door_open = False
+        self.passengers_inside = []
+        self.request_queue = []
+        self.total_trips = 0
+        self.trips_prevented = 0
+        self.energy_saved = 0.0
+        self.created_at = datetime.now()
+    
+    def move_to_floor(self, floor):
+        """Move elevator to specified floor"""
+        if floor < 0 or floor >= self.total_floors:
+            raise ValueError(f"Invalid floor: {floor}")
+        
+        self.destination_floor = floor
+        if floor > self.current_floor:
+            self.state = ElevatorState.MOVING_UP
+        elif floor < self.current_floor:
+            self.state = ElevatorState.MOVING_DOWN
+        else:
+            self.state = ElevatorState.IDLE
+    
+    def arrive_at_floor(self):
+        """Handle elevator arrival"""
+        self.current_floor = self.destination_floor
+        self.destination_floor = None
+        self.state = ElevatorState.DOORS_OPENING
+        self.total_trips += 1
+    
+    def open_doors(self):
+        """Open doors"""
+        self.door_open = True
+        self.state = ElevatorState.IDLE
+    
+    def close_doors(self):
+        """Close doors"""
+        self.door_open = False
+    
+    def emergency_stop(self):
+        """Emergency stop"""
+        self.state = ElevatorState.EMERGENCY_STOP
+        self.destination_floor = None
+    
+    def add_request(self, floor, has_person=True):
+        """Add floor request"""
+        if has_person and floor not in self.request_queue:
+            self.request_queue.append(floor)
+        elif not has_person:
+            self.trips_prevented += 1
+            self.energy_saved += Config.ENERGY_PER_TRIP
+    
+    def get_status(self):
+        """Get status"""
+        total_requests = self.total_trips + self.trips_prevented
+        efficiency = (self.trips_prevented / total_requests * 100) if total_requests > 0 else 100
+        
+        return {
+            'id': self.id,
+            'current_floor': self.current_floor,
+            'destination_floor': self.destination_floor,
+            'state': self.state.value,
+            'door_open': self.door_open,
+            'request_queue': self.request_queue,
+            'total_trips': self.total_trips,
+            'trips_prevented': self.trips_prevented,
+            'energy_saved': round(self.energy_saved, 2),
+            'efficiency': round(efficiency, 1)
+        }
+
+class Camera:
+    """Camera model"""
+    
+    def _init_(self, camera_id, location, camera_type='outside'):
+        self.id = camera_id
+        self.location = location
+        self.type = camera_type
+        self.active = True
+        self.person_detected = False
+        self.last_detection_time = None
+        self.detection_count = 0
+        self.frame_count = 0
+    
+    def update_detection(self, person_detected, confidence=0.0):
+        """Update detection status"""
+        self.person_detected = person_detected
+        self.frame_count += 1
+        
+        if person_detected:
+            self.last_detection_time = datetime.now()
+            self.detection_count += 1
+    
+    def get_status(self):
+        """Get camera status"""
+        return {
+            'id': self.id,
+            'location': self.location,
+            'type': self.type,
+            'active': self.active,
+            'person_detected': self.person_detected,
+            'last_detection': self.last_detection_time.isoformat() if self.last_detection_time else None,
+            'detection_count': self.detection_count,
+            'frame_count': self.frame_count
+        }
+
+# ============================================================================
+# SERVICES
+# ============================================================================
+
+class PersonDetectionService:
+    """AI person detection service (simplified for demo)"""
+    
+    def _init_(self):
+        self.confidence_threshold = Config.CONFIDENCE_THRESHOLD
+        logger.info("Person Detection Service initialized")
+    
+    def detect_person_from_camera(self, camera_index=0):
+        """
+        Detect person from camera (hardware implementation)
+        For production: Integrate with YOLOv8 or other detection models
+        """
+        try:
+            cap = cv2.VideoCapture(camera_index)
+            if not cap.isOpened():
+                return False, 0.0, []
+            
+            ret, frame = cap.read()
+            cap.release()
+            
+            if not ret:
+                return False, 0.0, []
+            
+            # TODO: Add actual YOLO detection here
+            # For now, returning simulated result
+            return self.simulate_detection(True)
+        except Exception as e:
+            logger.error(f"Camera error: {e}")
+            return False, 0.0, []
+    
+    def simulate_detection(self, person_present=True):
+        """Simulate person detection for demo"""
+        if person_present:
+            confidence = np.random.uniform(0.7, 0.95)
+            bbox = [100, 50, 300, 400]
+            return True, confidence, [{'bbox': bbox, 'confidence': confidence}]
+        else:
+            return False, 0.0, []
+
+class DecisionEngine:
+    """AI decision engine for elevator control"""
+    
+    def _init_(self):
+        self.decision_history = []
+        self.false_call_threshold = 5  # seconds
+        logger.info("Decision Engine initialized")
+    
+    def should_dispatch_elevator(self, floor, camera_data, elevator_state):
+        """
+        Main AI decision: Should elevator be dispatched?
+        
+        Returns: dict with 'dispatch', 'reason', 'confidence'
+        """
+        decision = {
+            'dispatch': False,
+            'reason': '',
+            'confidence': 0.0,
+            'timestamp': datetime.now().isoformat()
+        }
+        
+        # Rule 1: Check person detection
+        if not camera_data.get('person_detected', False):
+            decision['reason'] = 'No person detected at landing'
+            decision['confidence'] = 1.0
+            logger.info(f"Floor {floor}: Request denied - No person detected")
+            return decision
+        
+        # Rule 2: Check confidence
+        confidence = camera_data.get('confidence', 0.0)
+        if confidence < Config.CONFIDENCE_THRESHOLD:
+            decision['reason'] = f'Low confidence ({confidence:.2f})'
+            decision['confidence'] = confidence
+            logger.warning(f"Floor {floor}: Request denied - Low confidence")
+            return decision
+        
+        # Rule 3: Check emergency mode
+        if elevator_state == 'emergency_stop':
+            decision['reason'] = 'Elevator in emergency mode'
+            decision['confidence'] = 1.0
+            return decision
+        
+        # Rule 4: Check detection freshness
+        detection_time = camera_data.get('timestamp')
+        if detection_time:
+            time_diff = (datetime.now() - detection_time).total_seconds()
+            if time_diff > self.false_call_threshold:
+                decision['reason'] = f'Stale detection ({time_diff:.1f}s old)'
+                decision['confidence'] = max(0, 1.0 - (time_diff / 10))
+                return decision
+        
+        # All checks passed - dispatch!
+        decision['dispatch'] = True
+        decision['reason'] = 'Valid person detected, dispatching'
+        decision['confidence'] = confidence
+        logger.info(f"Floor {floor}: ✅ Approved - Confidence {confidence:.2f}")
+        
+        self.decision_history.append(decision)
+        return decision
+    
+    def get_decision_stats(self):
+        """Get decision statistics"""
+        total = len(self.decision_history)
+        if total == 0:
+            return {'total': 0, 'approved': 0, 'denied': 0, 'approval_rate': 0}
+        
+        approved = sum(1 for d in self.decision_history if d['dispatch'])
+        
+        return {
+            'total': total,
+            'approved': approved,
+            'denied': total - approved,
+            'approval_rate': round((approved / total) * 100, 1)
+        }
+
+class ElevatorController:
+    """Main elevator controller"""
+    
+    def _init_(self, total_floors=6):
+        self.elevator = Elevator(elevator_id=1, total_floors=total_floors)
+        self.person_detector = PersonDetectionService()
+        self.decision_engine = DecisionEngine()
+        
+        # Initialize cameras
+        self.outside_cameras = {
+            floor: Camera(f'outside_{floor}', floor, 'outside')
+            for floor in range(total_floors)
+        }
+        self.inside_camera = Camera('inside_1', 'elevator_interior', 'inside')
+        
+        logger.info("Elevator Controller initialized")
+    
+    async def process_floor_request(self, floor, simulate=True):
+        """Process floor request with AI validation"""
+        logger.info(f"Processing request for floor {floor}")
+        
+        camera = self.outside_cameras[floor]
+        
+        # Detect person
+        if simulate:
+            person_detected, confidence, _ = self.person_detector.simulate_detection(True)
+        else:
+            person_detected, confidence, _ = self.person_detector.detect_person_from_camera()
+        
+        camera.update_detection(person_detected, confidence)
+        
+        # Prepare camera data
+        camera_data = {
+            'person_detected': person_detected,
+            'confidence': confidence,
+            'timestamp': datetime.now()
+        }
+        
+        # Get AI decision
+        decision = self.decision_engine.should_dispatch_elevator(
+            floor, camera_data, self.elevator.state.value
+        )
+        
+        # Execute decision
+        if decision['dispatch']:
+            self.elevator.add_request(floor, has_person=True)
+            return {
+                'status': 'dispatched',
+                'floor': floor,
+                'reason': decision['reason'],
+                'confidence': decision['confidence']
+            }
+        else:
+            self.elevator.add_request(floor, has_person=False)
+            return {
+                'status': 'denied',
+                'floor': floor,
+                'reason': decision['reason'],
+                'confidence': decision['confidence']
+            }
+    
+    async def move_elevator(self):
+        """Simulate elevator movement"""
+        if not self.elevator.request_queue:
+            return
+        
+        next_floor = self.elevator.request_queue.pop(0)
+        self.elevator.move_to_floor(next_floor)
+        
+        travel_time = abs(next_floor - self.elevator.current_floor) * Config.ELEVATOR_SPEED
+        await asyncio.sleep(travel_time)
+        
+        self.elevator.arrive_at_floor()
+        self.elevator.open_doors()
+        
+        await asyncio.sleep(Config.DOOR_OPEN_TIME)
+        self.elevator.close_doors()
+    
+    def get_system_status(self):
+        """Get complete system status"""
+        return {
+            'elevator': self.elevator.get_status(),
+            'outside_cameras': {
+                floor: cam.get_status() 
+                for floor, cam in self.outside_cameras.items()
+            },
+            'inside_camera': self.inside_camera.get_status(),
+            'decision_stats': self.decision_engine.get_decision_stats(),
+            'timestamp': datetime.now().isoformat()
+        }
+    
+    def emergency_stop(self):
+        """Emergency stop"""
+        self.elevator.emergency_stop()
+        logger.critical("🚨 EMERGENCY STOP ACTIVATED")
+
+# ============================================================================
+# FLASK APPLICATION
+# ============================================================================
+
+app = Flask(_name_)
+app.config['SECRET_KEY'] = Config.SECRET_KEY
+CORS(app)
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
+
+# Initialize controller
+controller = ElevatorController(total_floors=Config.TOTAL_FLOORS)
+
+# ============================================================================
+# REST API ENDPOINTS
+# ============================================================================
+
+@app.route('/api/status', methods=['GET'])
+def get_status():
+    """Get system status"""
+    return jsonify(controller.get_system_status())
+
+@app.route('/api/call-elevator', methods=['POST'])
+def call_elevator():
+    """Call elevator to floor"""
+    data = request.get_json()
+    floor = data.get('floor')
+    simulate = data.get('simulate', True)
+    
+    if floor is None:
+        return jsonify({'error': 'Floor number required'}), 400
+    
+    # Process request
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    result = loop.run_until_complete(controller.process_floor_request(floor, simulate))
+    loop.close()
+    
+    return jsonify(result)
+
+@app.route('/api/emergency-stop', methods=['POST'])
+def emergency_stop():
+    """Emergency stop"""
+    controller.emergency_stop()
+    return jsonify({'status': 'emergency_stop_activated'})
+
+@app.route('/api/metrics', methods=['GET'])
+def get_metrics():
+    """Get performance metrics"""
+    status = controller.get_system_status()
+    elevator = status['elevator']
+    
+    return jsonify({
+        'total_trips': elevator['total_trips'],
+        'trips_prevented': elevator['trips_prevented'],
+        'energy_saved_kwh': elevator['energy_saved'],
+        'efficiency_percentage': elevator['efficiency'],
+        'cost_saved_usd': round(elevator['energy_saved'] * Config.COST_PER_KWH, 2),
+        'decision_stats': status['decision_stats']
+    })
+
+@app.route('/api/cameras', methods=['GET'])
+def get_cameras():
+    """Get camera statuses"""
+    status = controller.get_system_status()
+    return jsonify({
+        'outside_cameras': status['outside_cameras'],
+        'inside_camera': status['inside_camera']
+    })
+
+# ============================================================================
+# WEBSOCKET HANDLERS
+# ============================================================================
+
+@socketio.on('connect')
+def handle_connect():
+    """Client connected"""
+    logger.info('Client connected')
+    emit('connection_response', {'status': 'connected'})
+
+@socketio.on('disconnect')
+def handle_disconnect():
+    """Client disconnected"""
+    logger.info('Client disconnected')
+
+@socketio.on('call_elevator')
+def handle_call_elevator(data):
+    """Handle elevator call via WebSocket"""
+    floor = data.get('floor')
+    simulate = data.get('simulate', True)
+    
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    result = loop.run_until_complete(controller.process_floor_request(floor, simulate))
+    loop.close()
+    
+    emit('elevator_status_update', controller.get_system_status(), broadcast=True)
+    emit('call_result', result)
+
+@socketio.on('get_status')
+def handle_get_status():
+    """Get status via WebSocket"""
+    emit('status_update', controller.get_system_status())
+
+@socketio.on('emergency_stop')
+def handle_emergency_stop():
+    """Emergency stop via WebSocket"""
+    controller.emergency_stop()
+    emit('emergency_activated', {'status': 'emergency_stop'}, broadcast=True)
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+if _name_ == '_main_':
+    logger.info("=" * 60)
+    logger.info("Smart Elevator Control System - Backend Server")
+    logger.info("=" * 60)
+    logger.info(f"Total Floors: {Config.TOTAL_FLOORS}")
+    logger.info(f"AI Detection Threshold: {Config.CONFIDENCE_THRESHOLD}")
+    logger.info("Server starting on http://localhost:5000")
+    logger.info("=" * 60)
+    
+    socketio.run(app, host='0.0.0.0', port=5000, debug=Config.DEBUG)
